@@ -67,20 +67,24 @@ namespace ChronoScreen {
         public bool CleanOcrSpaces = true;
         public double ChangeThreshold = 14.0;
         public double NoiseLearnRate = 0.18;
-        public string[] PrivacyKeywords = new[] { "InPrivate", "シークレット", "Private Browsing", "Bitwarden", "KeePass", "1Password", "Windows セキュリティ" };
-        public void EnsureExists(string path) {
-            if (File.Exists(path)) return;
-            string def = "# ChronoScreen Configuration\r\n" +
+        public void Save(string path) {
+            string content = "# ChronoScreen Configuration\r\n" +
                 "CaptureIntervalMs=" + CaptureIntervalMs + "\r\n" +
                 "MaxFrames=" + MaxFrames + "\r\n" +
                 "JpegQuality=" + JpegQuality + "\r\n" +
                 "ScalePercent=" + ScalePercent + "\r\n" +
                 "PauseOnFullscreen=" + PauseOnFullscreen.ToString().ToLower() + "\r\n" +
                 "PauseOnIdleSec=" + PauseOnIdleSec + "\r\n" +
-                "EnableHotkey=" + EnableHotkey.ToString().ToLower() + "\r\n" + "FollowActiveMonitor=" + FollowActiveMonitor.ToString().ToLower() + "\r\n" + "CleanOcrSpaces=" + CleanOcrSpaces.ToString().ToLower() + "\r\n" +
+                "EnableHotkey=" + EnableHotkey.ToString().ToLower() + "\r\n" +
+                "FollowActiveMonitor=" + FollowActiveMonitor.ToString().ToLower() + "\r\n" +
+                "CleanOcrSpaces=" + CleanOcrSpaces.ToString().ToLower() + "\r\n" +
                 "ChangeThreshold=" + ChangeThreshold + "\r\n" +
                 "NoiseLearnRate=" + NoiseLearnRate + "\r\n";
-            try { File.WriteAllText(path, def, Encoding.UTF8); } catch { }
+            try { File.WriteAllText(path, content, Encoding.UTF8); } catch { }
+        }
+
+        public void EnsureExists(string path) {
+            if (!File.Exists(path)) Save(path);
         }
 
         public void Load(string path) {
@@ -103,7 +107,6 @@ namespace ChronoScreen {
                 else if (k == "CleanOcrSpaces" && bool.TryParse(v, out b)) CleanOcrSpaces = b;
                 else if (k == "ChangeThreshold" && double.TryParse(v, out d)) ChangeThreshold = Math.Max(2.0, Math.Min(80.0, d));
                 else if (k == "NoiseLearnRate" && double.TryParse(v, out d)) NoiseLearnRate = Math.Max(0.02, Math.Min(0.60, d));
-                else if (k == "PrivacyKeywords") PrivacyKeywords = v.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
             }
         }
     }
@@ -632,22 +635,24 @@ namespace ChronoScreen {
     }
 
     class TimeTravelForm : Form {
-        private readonly List<TimeFrame> _frames;
+        private readonly List<TimeFrame> _allFrames;
+        private List<TimeFrame> _frames;
         private readonly AppConfig _cfg;
         private readonly PictureBox _pic;
         private readonly Label _lblHeader, _lblStatusLeft, _lblStatusMid, _lblStatusRight;
         private readonly TimelineFilmstrip _filmstrip;
         private readonly Button _btnPin;
+        private readonly TextBox _txtSearch;
         private readonly OcrToastCard _toast;
         private bool _selecting = false, _panning = false, _spaceDown = false;
         private Point _selStart, _selEnd, _panStart;
         private PointF _panOffset = PointF.Empty, _panStartOffset = PointF.Empty;
         private float _zoomFactor = 1.0f;
         private Rectangle _selRectCtrl = Rectangle.Empty;
-
         public TimeTravelForm(List<TimeFrame> frames, AppConfig cfg) {
             _cfg = cfg;
-            _frames = frames;
+            _allFrames = frames;
+            _frames = new List<TimeFrame>(frames);
             Text = "ChronoScreen - スクリーン履歴ビューア";
             FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 19, 24); ForeColor = Color.FromArgb(230, 232, 238);
@@ -664,7 +669,10 @@ namespace ChronoScreen {
             var btnCopy = MakeFlatBtn("画像コピー", Color.FromArgb(42, 110, 190), 82); btnCopy.Click += OnCopyClick;
             var btnNextApp = MakeFlatBtn("次の窓 >|", Color.FromArgb(50, 56, 72), 72); btnNextApp.Click += (s, e) => JumpApp(1);
             var btnPrevApp = MakeFlatBtn("|< 前の窓", Color.FromArgb(50, 56, 72), 72); btnPrevApp.Click += (s, e) => JumpApp(-1);
-            topBar.Controls.AddRange(new Control[] { _lblHeader, btnPrevApp, btnNextApp, btnCopy, btnSave, btnClose });
+                        _txtSearch = new TextBox { Width = 165, Dock = DockStyle.Right, BackColor = Color.FromArgb(18, 20, 26), ForeColor = Color.FromArgb(235, 240, 248), BorderStyle = BorderStyle.FixedSingle, Font = new Font("Yu Gothic UI", 9f), Margin = new Padding(0, 2, 8, 2) };
+            _txtSearch.TextChanged += (s, e) => ApplyFilter(_txtSearch.Text);
+            var lblSearch = new Label { Text = "🔍 絞り込み:", Width = 72, Dock = DockStyle.Right, ForeColor = Color.FromArgb(150, 175, 210), Font = new Font("Yu Gothic UI", 8.5f), TextAlign = ContentAlignment.MiddleRight };
+            topBar.Controls.AddRange(new Control[] { _lblHeader, lblSearch, _txtSearch, btnPrevApp, btnNextApp, btnCopy, btnSave, btnClose });
 
             _filmstrip = new TimelineFilmstrip { Dock = DockStyle.Bottom, Frames = _frames };
             _filmstrip.IndexChanged += ShowFrame;
@@ -688,13 +696,27 @@ namespace ChronoScreen {
             KeyDown += (s, e) => {
                 if (e.KeyCode == Keys.Space) { _spaceDown = true; _pic.Cursor = Cursors.SizeAll; }
                 else if (e.KeyCode == Keys.D0 || e.KeyCode == Keys.NumPad0) ResetZoom();
-                else if (e.KeyCode == Keys.Escape) { if (_selRectCtrl.Width > 0) { _selRectCtrl = Rectangle.Empty; _pic.Invalidate(); } else if (_zoomFactor > 1.01f) ResetZoom(); else Close(); }
-                else if (e.KeyCode == Keys.Left) _filmstrip.SetIdx(_filmstrip.CurrentIndex - 1, true);
-                else if (e.KeyCode == Keys.Right) _filmstrip.SetIdx(_filmstrip.CurrentIndex + 1, true);
+                else if (e.Control && e.KeyCode == Keys.F) { _txtSearch.Focus(); _txtSearch.SelectAll(); }
+                else if (e.KeyCode == Keys.Escape) { if (_txtSearch.Focused && _txtSearch.Text.Length > 0) { _txtSearch.Clear(); _pic.Focus(); } else if (_selRectCtrl.Width > 0) { _selRectCtrl = Rectangle.Empty; _pic.Invalidate(); } else if (_zoomFactor > 1.01f) ResetZoom(); else Close(); }
+                else if (e.KeyCode == Keys.Left && !_txtSearch.Focused) _filmstrip.SetIdx(_filmstrip.CurrentIndex - 1, true);
+                else if (e.KeyCode == Keys.Right && !_txtSearch.Focused) _filmstrip.SetIdx(_filmstrip.CurrentIndex + 1, true);
             };
             KeyUp += (s, e) => { if (e.KeyCode == Keys.Space) { _spaceDown = false; _panning = false; _pic.Cursor = Cursors.Cross; } };
             if (_frames.Count > 0) _filmstrip.SetIdx(_frames.Count - 1, true);
         }
+        private void ApplyFilter(string query) {
+            string q = (query ?? "").Trim();
+            if (string.IsNullOrEmpty(q)) _frames = new List<TimeFrame>(_allFrames);
+            else {
+                var filtered = new List<TimeFrame>();
+                foreach (var f in _allFrames) if (f.WindowTitle != null && f.WindowTitle.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) filtered.Add(f);
+                _frames = filtered;
+            }
+            _filmstrip.Frames = _frames;
+            if (_frames.Count > 0) _filmstrip.SetIdx(_frames.Count - 1, true);
+            else { _pic.Image = null; _pic.Invalidate(); _lblStatusMid.Text = "一致する履歴がありません"; _lblStatusRight.Text = "0/0"; }
+        }
+
         private void ResetZoom() { _zoomFactor = 1.0f; _panOffset = PointF.Empty; _selRectCtrl = Rectangle.Empty; _pic.Invalidate(); UpdateZoomLabel(); }
         private void UpdateZoomLabel() { if (_frames.Count > 0) _lblStatusRight.Text = string.Format("{0:F0}% | {1}/{2}", _zoomFactor * 100, _filmstrip.CurrentIndex + 1, _frames.Count); }
         private RectangleF GetDisplayRect() { if (_pic.Image == null) return RectangleF.Empty; int iw = _pic.Image.Width, ih = _pic.Image.Height, cw = _pic.ClientSize.Width, ch = _pic.ClientSize.Height; float eff = Math.Min((float)cw / iw, (float)ch / ih) * _zoomFactor; return new RectangleF((cw - iw * eff) * 0.5f + _panOffset.X, (ch - ih * eff) * 0.5f + _panOffset.Y, iw * eff, ih * eff); }
@@ -866,8 +888,8 @@ namespace ChronoScreen {
             _menu.Opening += (s, e) => UpdateStats();
         }
 
-        private ToolStripMenuItem MakeToggleOpt(string text, bool init, Action<bool> setter) { var i = new ToolStripMenuItem(text) { Checked = init }; i.Click += (s, e) => { i.Checked = !i.Checked; setter(i.Checked); }; return i; }
-        private void SetInterval(int ms) { _cfg.CaptureIntervalMs = ms; _timer.Interval = ms; }
+        private ToolStripMenuItem MakeToggleOpt(string text, bool init, Action<bool> setter) { var i = new ToolStripMenuItem(text) { Checked = init }; i.Click += (s, e) => { i.Checked = !i.Checked; setter(i.Checked); _cfg.Save(_cfgPath); }; return i; }
+        private void SetInterval(int ms) { _cfg.CaptureIntervalMs = ms; _timer.Interval = ms; _cfg.Save(_cfgPath); }
 
         private void UpdateStats() {
             double mb = _buffer.TotalBytes / (1024.0 * 1024.0);
@@ -941,6 +963,7 @@ namespace ChronoScreen {
         private void ExitApp() { _timer.Stop(); _hkSink.Dispose(); _buffer.Clear(); _tray.Visible = false; _iconOn.Dispose(); _iconOff.Dispose(); Application.Exit(); }
     }
 }
+
 
 
 
